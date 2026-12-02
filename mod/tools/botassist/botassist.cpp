@@ -574,12 +574,15 @@ static void PoiRebuild();
 static void LoadRides(const std::string& map); // nav_tools.inl: the lifts, trains and teleports of a .navtxt mesh
 static void LoadNav()
 {
-    std::string map = String(*(int*)((DWORD)*g_pGlobals + GV_MAPNAME));
+    const char* mapName = String(*(int*)((DWORD)*g_pGlobals + GV_MAPNAME));
+    if (!mapName)
+        mapName = "";
     int levels = CheckClock();
     bool restarted = levels != g_nav.level;
     g_nav.level = levels;
-    if (map.empty() || (map == g_nav.map && !restarted))
+    if (!*mapName || (g_nav.map == mapName && !restarted))
         return;
+    std::string map = mapName;
     if (map == g_nav.map)
     {
         Log("new match on %s", map.c_str());
@@ -7032,7 +7035,15 @@ static unsigned PsStamp(const Personality& p)
 }
 static void PsProfile(unsigned char* prof, const Personality& p)
 {
-    *(float*)(prof + PROFILE_AGGRESSION) = p.aggression;
+    int gm = GameMode();
+    bool respawn = gm == 1 || gm == 2 || gm == 4 || gm == 5;
+    bool hostage = g_nav.map.size() >= 3 && !_strnicmp(g_nav.map.c_str(), "cs_", 3);
+    float agg = p.aggression;
+    if (respawn)
+        agg = 0.65f + 0.30f * p.aggression;
+    else if (hostage)
+        agg = 0.45f + 0.50f * p.aggression;
+    *(float*)(prof + PROFILE_AGGRESSION) = agg;
     *(float*)(prof + PROFILE_TEAMWORK) = p.teamwork;
     float sk = *(float*)(prof + PROFILE_SKILL) + (p.aim - 0.5f) * 0.3f;
     *(float*)(prof + PROFILE_SKILL) = sk < 0.0f ? 0.0f : sk > 1.0f ? 1.0f : sk;

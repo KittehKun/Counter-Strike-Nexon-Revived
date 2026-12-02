@@ -122,6 +122,12 @@ struct PvpMood
     void* buddy = nullptr;
     float buddyAt = -100;
     unsigned char supplyWant = 0;
+    float navFailUntil = 0;
+    V3 navFailGoal{};
+    float idleSince = -100;
+    V3 idlePos{};
+    V3 roamGoal{};
+    float roamUntil = 0;
 };
 
 struct PvpBot
@@ -129,7 +135,7 @@ struct PvpBot
     PvpView view;
     PvpPlan plan;
     PvpMood mood;
-    std::map<void*, PvpSeen> seen;
+    std::unordered_map<void*, PvpSeen> seen;
     bool alive = false;
     bool aliveSet = false;
     float siteRound = -100;
@@ -164,7 +170,16 @@ static float g_pvpRoundTime = -100;
 static int g_pvpNextDeathSpotId = 0;
 static int g_pvpCarefulTeam = 0;
 static bool g_pvpDeathAvoidCounted = false;
+struct PvpPlayerSnap
+{
+    void* edict;
+    V3 origin, eye, aimPt, vel, fwd;
+    float health;
+    int team, flags;
+    bool alive, isBot, firing;
+};
 static std::vector<void*> g_pvpPlayers;
+static std::vector<PvpPlayerSnap> g_pvpSnap;
 static float g_pvpPlayersAt = -1;
 static float g_pvpNadesAt = -100;
 static float g_pvpTradeAt = -100;
@@ -250,6 +265,7 @@ static void PvpResetAll()
     g_pvpBombPlantedAt = -100;
     g_pvpEcoSaves = g_pvpRetakeWaits = g_pvpPostPlants = 0;
     g_pvpPlayers.clear();
+    g_pvpSnap.clear();
     g_pvpPlayersAt = -1;
     g_pvpNadesAt = -100;
     g_pvpTradeAt = -100;
@@ -303,22 +319,66 @@ static bool PvpFfa()
     return m == 1 || m == 4;
 }
 
+static bool PvpRoundMode()
+{
+    int m = GameMode();
+    return (m == 0 || m == 3 || m == 6 || m == 7) && !CoopMode();
+}
+
+static bool PvpRespawnMode()
+{
+    int m = GameMode();
+    return (m == 1 || m == 2 || m == 4 || m == 5) && !CoopMode();
+}
+
+static void PvpEnsurePlayers(float now)
+{
+    if (now == g_pvpPlayersAt)
+        return;
+    g_pvpPlayersAt = now;
+    g_pvpPlayers.clear();
+    g_pvpSnap.clear();
+    auto entOf = (EntityOfIndexFn)((void**)(MP_ENGFUNCS + g_mpDelta))[ENG_PENTITYOFENTINDEX];
+    int maxClients = *(int*)((DWORD)*g_pGlobals + GV_MAXCLIENTS);
+    for (int i = 1; i <= maxClients && i <= 64; i++)
+    {
+        void* e = entOf(i);
+        if (!e)
+            continue;
+        unsigned char* v = Vars(e);
+        int flags = F<int>(v, EV_FLAGS);
+        if (!(flags & FL_CLIENT))
+            continue;
+        g_pvpPlayers.push_back(e);
+        PvpPlayerSnap snap;
+        snap.edict = e;
+        snap.origin = Origin(e);
+        snap.eye = Eye(e);
+        snap.aimPt = AimPoint(e);
+        snap.vel = Vec((float*)(v + EV_VELOCITY));
+        snap.fwd = Forward(F<float>(v, EV_VANGLE), F<float>(v, EV_VANGLE + 4));
+        snap.health = F<float>(v, EV_HEALTH);
+        snap.team = TeamOf(e);
+        snap.flags = flags;
+        snap.alive = Alive(e);
+        snap.isBot = (flags & FL_FAKECLIENT) != 0;
+        if (snap.isBot)
+        {
+            BotState* es = FindBotState(e);
+            snap.firing = es && es->wasFiring;
+        }
+        else
+        {
+            V3 punch = Vec((float*)(v + EV_PUNCHANGLE));
+            snap.firing = fabsf(punch.x) + fabsf(punch.y) > 0.3f;
+        }
+        g_pvpSnap.push_back(snap);
+    }
+}
+
 template <class Fn> static void PvpForPlayers(V3 center, float radius, Fn fn)
 {
-    float now = Now();
-    if (now != g_pvpPlayersAt)
-    {
-        g_pvpPlayersAt = now;
-        g_pvpPlayers.clear();
-        auto entOf = (EntityOfIndexFn)((void**)(MP_ENGFUNCS + g_mpDelta))[ENG_PENTITYOFENTINDEX];
-        int maxClients = *(int*)((DWORD)*g_pGlobals + GV_MAXCLIENTS);
-        for (int i = 1; i <= maxClients && i <= 64; i++)
-        {
-            void* e = entOf(i);
-            if (e && (F<int>(Vars(e), EV_FLAGS) & FL_CLIENT))
-                g_pvpPlayers.push_back(e);
-        }
-    }
+    PvpEnsurePlayers(Now());
     float r2 = radius * radius;
     for (void* e : g_pvpPlayers)
     {
@@ -343,20 +403,21 @@ static bool PvpGunInHand(void* bot)
     const char* m = String(F<int>(Vars(bot), EV_WEAPONMODEL));
     if (!m || !*m)
         return false;
-    std::string s = m;
-    for (auto& c : s)
-        c = (char)tolower((unsigned char)c);
+    char buf[128];
+    size_t i = 0;
+    for (; i + 1 < sizeof(buf) && m[i]; i++)
+        buf[i] = (char)tolower((unsigned char)m[i]);
+    buf[i] = 0;
     for (const char* no : { "knife", "grenade", "flashbang", "smoke", "c4", "bomb", "hegren" })
-        if (s.find(no) != std::string::npos)
+        if (strstr(buf, no))
             return false;
     return true;
 }
 
-static int PvpTier(void* bot)
+static int PvpTier(void* bot, BotState* stHint = nullptr)
 {
-    MatchBot* rb = nullptr;
-    if (BotState* st = FindBotState(bot))
-        rb = RoomBotOf(bot, *st);
+    BotState* st = stHint ? stHint : FindBotState(bot);
+    MatchBot* rb = st ? RoomBotOf(bot, *st) : nullptr;
     float d = rb && rb->skill >= 0 ? (float)rb->skill : cfg.skill >= 0 ? (float)cfg.skill : g_difficulty;
     d = d < 0 ? 0 : d > 7 ? 7 : d;
     return (int)(d + 0.5f);

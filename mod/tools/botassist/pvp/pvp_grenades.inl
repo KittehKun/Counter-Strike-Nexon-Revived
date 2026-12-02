@@ -16,7 +16,7 @@ static int PvpGrenadeKind(void* e) // 1 HE, 2 flash, 3 smoke, 0 not a grenade
 
 static void PvpNadeWatch(float now)
 {
-    if (now - g_pvpNadesAt < 0.2f && now >= g_pvpNadesAt) // (the whole map's entities: 5 times a second)
+    if (now - g_pvpNadesAt < 0.25f && now >= g_pvpNadesAt) // (the whole map's entities: 4 times a second)
         return;
     g_pvpNadesAt = now;
     std::map<void*, PvpNade> seen;
@@ -154,7 +154,7 @@ static bool PvpThrowArc(void* bot, V3 eye, V3 to, float& pitchOut)
     if (dx < 50.0f)
         return false;
     flat = flat * (1.0f / dx);
-    for (int p = 20; p >= -70; p -= 2)
+    for (int p = 20; p >= -70; p -= 4)
     {
         float tp = p < 0 ? -10.0f + p * 80.0f / 90.0f : -10.0f + p * 100.0f / 90.0f;
         float vel = (90.0f - tp) * 6.0f;
@@ -415,7 +415,7 @@ static void PvpNadeDecide(void* bot, PvpBot& b, const Personality& ps, int team,
 
 static void PvpDeathSpotFlash(void* bot, PvpBot& b, const Personality& ps, int team, V3 eye, float now, int tier)
 {
-    if ((team != 1 && team != 2) || g_pvpDeathSpots[team].empty() || ps.aggression < 0.55f)
+    if (PvpRespawnMode() || (team != 1 && team != 2) || g_pvpDeathSpots[team].empty() || ps.aggression < 0.55f)
         return;
     PvpMood& md = b.mood;
     if (md.nadeStage || (now < md.nextThrow && now > md.nextThrow - 60.0f))
@@ -428,6 +428,12 @@ static void PvpDeathSpotFlash(void* bot, PvpBot& b, const Personality& ps, int t
     float& tl = g_pvpTeamNadeAt[team];
     if (now - tl < 3.0f && now >= tl)
         return;
+    struct SpotCand
+    {
+        float d;
+        const PvpDeathSpot* s;
+    };
+    std::vector<SpotCand> cands;
     for (const PvpDeathSpot& s : g_pvpDeathSpots[team])
     {
         if (g_pvpRoundIdx - s.roundIdx >= 3 || PvpDeathClearedHas(md.deathCleared, s.id))
@@ -435,6 +441,16 @@ static void PvpDeathSpotFlash(void* bot, PvpBot& b, const Personality& ps, int t
         float d = Len(s.killerPos - eye);
         if (d < 350.0f || d > 1400.0f)
             continue;
+        cands.push_back({ d, &s });
+    }
+    if (cands.empty())
+        return;
+    std::sort(cands.begin(), cands.end(), [](const SpotCand& a, const SpotCand& c) { return a.d < c.d; });
+    size_t limit = cands.size() < 2 ? cands.size() : 2;
+    for (size_t i = 0; i < limit; i++)
+    {
+        const PvpDeathSpot& s = *cands[i].s;
+        float d = cands[i].d;
         TraceResult tr;
         if (Trace(eye, s.killerPos, bot, 1, tr))
             continue;

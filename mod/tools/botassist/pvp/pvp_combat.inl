@@ -486,14 +486,14 @@ static bool PvpMixedCore(void* bot, BotState& st, unsigned char* v, float* aim, 
     Personality ps = PersonalityOf(bot);
     int team = TeamOf(bot);
     V3 eye = Eye(bot);
-    int tier = PvpTier(bot);
+    int tier = PvpTier(bot, &st);
     PvpBot& b = PvpOf(bot);
 
     // Perception and mood always run, even while holding knife/grenade/C4 or interacting with an objective.
     void* target = nullptr;
     bool unnoticed = false;
     void* noticing = nullptr;
-    PvpUpdatePerception(bot, b, ps, team, eye, F<float>(v, EV_VANGLE + 4), now, dt, tier, target, unnoticed, noticing);
+    PvpUpdatePerception(bot, b, ps, team, st.slot, eye, F<float>(v, EV_VANGLE + 4), now, dt, tier, target, unnoticed, noticing);
 
     const PvpSeen* memory = nullptr;
     void* memEnemy = nullptr;
@@ -589,11 +589,17 @@ static bool PvpMixedCore(void* bot, BotState& st, unsigned char* v, float* aim, 
         int role = 0;
         bool holdAim = false, holdDuck = false, walkQuiet = false;
         float holdYaw = 0.0f;
+        bool manualOrder = st.ordered && st.order != ORDER_INDEPENDENT;
         g_pvpCarefulTeam = (ps.caution >= 0.55f && (team == 1 || team == 2)) ? team : 0;
         g_pvpDeathAvoidCounted = false;
-        bool usedRole = PvpRoundRole(bot, st, b, ps, team, Origin(bot), now, aim[1], fwd, side, role, holdAim, holdYaw,
-                                     holdDuck, walkQuiet);
+        bool usedRole = !manualOrder && PvpRoundRole(bot, st, b, ps, team, Origin(bot), now, aim[1], fwd, side, role, holdAim,
+                                                     holdYaw, holdDuck, walkQuiet);
         g_pvpCarefulTeam = 0;
+        if (usedRole)
+            b.mood.roamUntil = 0, b.mood.idleSince = -100;
+        else if (!manualOrder && PvpRespawnMode() &&
+                 PvpRespawnUnstick(bot, st, b.mood, v, team, Origin(bot), now, fwd, side, aim[1]))
+            usedRole = true;
         if (!usedRole && !st.path.empty())
             st.path.clear();
         if (usedRole && fabsf(fwd) < 1.0f && fabsf(side) < 1.0f)
@@ -662,6 +668,8 @@ static bool PvpMixedCore(void* bot, BotState& st, unsigned char* v, float* aim, 
         return false;
     }
 
+    b.mood.roamUntil = 0;
+    b.mood.idleSince = -100;
     if (!st.aimInit || !was)
     {
         st.yaw = F<float>(v, EV_VANGLE + 4);

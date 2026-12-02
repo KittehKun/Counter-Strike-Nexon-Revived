@@ -1,19 +1,17 @@
 // Perception (sight, light, smoke occlusion, hearing), trade tracking, and callouts.
 
-static float PvpSpotTime(void* bot, void* enemy, float dist, const Personality& ps, bool& dark, int& light)
+static float PvpSpotTime(const PvpPlayerSnap& es, float dist, const Personality& ps, bool& dark, int& light)
 {
     float t = 0.09f + (dist > 2500.0f ? 1.0f : dist / 2500.0f) * 0.42f;
-    V3 vel = Vec((float*)(Vars(enemy) + EV_VELOCITY));
-    if (Len2D(vel) < 40.0f)
+    if (Len2D(es.vel) < 40.0f)
         t *= 1.25f; // standing still
-    V3 punch = Vec((float*)(Vars(enemy) + EV_PUNCHANGLE));
-    if (fabsf(punch.x) + fabsf(punch.y) > 0.3f)
+    if (es.firing)
         t *= 0.45f; // firing: muzzle flash and noise
     dark = false;
     light = -1;
-    if (IsHuman(enemy))
+    if (!es.isBot)
     {
-        light = F<int>(Vars(enemy), 0x134); // pev->light_level
+        light = F<int>(Vars(es.edict), 0x134); // pev->light_level
         if (light >= 0 && light <= 255)
         {
             g_pvpLightMin = (std::min)(g_pvpLightMin, light);
@@ -28,31 +26,18 @@ static float PvpSpotTime(void* bot, void* enemy, float dist, const Personality& 
     return t * (1.25f - 0.5f * ps.reaction);
 }
 
-static bool PvpEnemyFiring(void* e)
-{
-    if (F<int>(Vars(e), EV_FLAGS) & FL_FAKECLIENT)
-    {
-        BotState* es = FindBotState(e);
-        return es && es->wasFiring;
-    }
-    V3 punch = Vec((float*)(Vars(e) + EV_PUNCHANGLE));
-    return fabsf(punch.x) + fabsf(punch.y) > 0.3f;
-}
-
-static bool PvpHear(void* bot, void* e, PvpSeen& s, float dist, bool los, int tier, float now)
+static bool PvpHear(void* bot, const PvpPlayerSnap& es, PvpSeen& s, float dist, bool los, int tier, float now)
 {
     const char* what = nullptr;
     float range = 0;
-    V3 vel = Vec((float*)(Vars(e) + EV_VELOCITY));
-    int ef = F<int>(Vars(e), EV_FLAGS);
-    bool defusing = !g_meBombs.empty() && TeamOf(bot) == 1 && TeamOf(e) == 2 &&
-                    (F<int>(Vars(e), PVP_EV_BUTTON) & PVP_IN_USE) &&
-                    Len2D(Origin(e) - g_meBombs[0].at) < 140.0f;
+    bool defusing = !g_meBombs.empty() && TeamOf(bot) == 1 && es.team == 2 &&
+                    (F<int>(Vars(es.edict), PVP_EV_BUTTON) & PVP_IN_USE) &&
+                    Len2D(es.origin - g_meBombs[0].at) < 140.0f;
     if (defusing)
         what = "defuse", range = los ? 1100.0f : 900.0f;
-    else if (PvpEnemyFiring(e))
+    else if (es.firing)
         what = "gunfire", range = 2000.0f;
-    else if (Len2D(vel) > 150.0f && (ef & FL_ONGROUND) && !(ef & FL_DUCKING))
+    else if (Len2D(es.vel) > 150.0f && (es.flags & FL_ONGROUND) && !(es.flags & FL_DUCKING))
         what = "footsteps", range = 1100.0f;
     if (!what)
         return false;
@@ -74,7 +59,7 @@ static bool PvpHear(void* bot, void* e, PvpSeen& s, float dist, bool los, int ti
     {
         float err = (std::max)(40.0f, dist * (0.25f - 0.02f * tier));
         float a = (rand() % 6283) / 1000.0f, r = err * (rand() % 1001) / 1000.0f;
-        s.heardPos = AimPoint(e) + V3{ cosf(a) * r, sinf(a) * r, 0 };
+        s.heardPos = es.aimPt + V3{ cosf(a) * r, sinf(a) * r, 0 };
     }
     s.heardWhat = what;
     s.heardFromMate = false;
@@ -170,7 +155,7 @@ static void PvpTradeWatch(float now)
     }
 }
 
-static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int team, V3 eye, float viewYawNow, float now,
+static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int team, int slot, V3 eye, float viewYawNow, float now,
                                 float dt, int tier, void*& target, bool& unnoticed, void*& noticing)
 {
     target = nullptr;
@@ -181,9 +166,14 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
     PvpMood& look = b.mood;
     auto& seen = b.seen;
 
+    PvpEnsurePlayers(now);
+    int nPlayers = (int)g_pvpSnap.size();
+    float scanInterval = look.scanTarget ? 0.08f : (nPlayers > 24 ? 0.16f : nPlayers > 14 ? 0.12f : 0.08f);
+    if (look.lastScanAt < -50.0f)
+        look.lastScanAt = now - (slot & 7) * (scanInterval / 8.0f);
     float sdt = now - look.lastScanAt;
-    bool doScan = sdt >= 0.08f || sdt < 0 || !look.scanTarget || !Alive(look.scanTarget) ||
-                  !PvpIsEnemy(bot, look.scanTarget, team);
+    bool lostTarget = look.scanTarget && (!Alive(look.scanTarget) || !PvpIsEnemy(bot, look.scanTarget, team));
+    bool doScan = sdt >= scanInterval || sdt < 0 || lostTarget;
     if (!doScan)
     {
         target = look.scanTarget;
@@ -196,23 +186,30 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
     sdt = sdt < 0 || sdt > 0.25f ? dt : sdt;
     look.lastScanAt = now;
 
-    PvpForPlayers(eye, 4000.0f, [&](void* e) {
-        if (e == bot || !(F<int>(Vars(e), EV_FLAGS) & FL_CLIENT) || !Alive(e))
-            return;
-        if (!PvpIsEnemy(bot, e, team))
-            return;
+    bool ffa = PvpFfa();
+    for (const PvpPlayerSnap& es : g_pvpSnap)
+    {
+        void* e = es.edict;
+        if (!es.alive || e == bot)
+            continue;
+        if (!ffa && (es.team <= 0 || es.team == team))
+            continue;
+        V3 dAim = es.aimPt - eye;
+        float distSq = dAim.x * dAim.x + dAim.y * dAim.y + dAim.z * dAim.z;
+        if (distSq > 3500.0f * 3500.0f)
+            continue;
         PvpSeen& s = seen[e];
         TraceResult tr;
-        V3 at = AimPoint(e);
+        V3 at = es.aimPt;
         bool tracking = s.spotted && now - s.lastSeen < 0.5f;
         float off = fabsf(AngleDiff(YawOf(at - eye), viewYawNow));
-        bool inView = Len(at - eye) < 3500.0f && off < (tracking ? 120.0f : 75.0f) && now >= look.blindUntil;
+        bool inView = off < (tracking ? 120.0f : 75.0f) && now >= look.blindUntil;
         float pdt = sdt;
-        if (inView && !s.spotted && s.aware <= 0.0f && Len(at - eye) > 1200.0f)
+        if (inView && !s.spotted && s.aware <= 0.0f && distSq > 1200.0f * 1200.0f)
         {
             float since = now - s.lookedAt;
             if (since >= 0.0f && since < 0.25f)
-                return;
+                continue;
             pdt = since > 0.3f || since < 0.0f ? sdt : since;
         }
         if (inView)
@@ -222,23 +219,24 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
             return (Trace(eye, pt, bot, 1, tr) || tr.pHit == e) && !PvpSmokeBlocks(eye, pt, now);
         };
         bool los = inView && clearOfSmoke(at);
-        if (inView && !los && Len(at - eye) < 3000.0f)
+        if (inView && !los && (distSq < 1400.0f * 1400.0f || tracking))
         {
-            V3 head = Eye(e), legs = Origin(e) - V3{ 0, 0, 22 };
+            V3 head = es.eye, legs = es.origin - V3{ 0, 0, 22 };
             if (clearOfSmoke(head))
                 los = true, at = head;
             else if (clearOfSmoke(legs))
                 los = true, at = legs;
         }
 
-        float dist = Len(at - eye);
+        float dist = sqrtf(distSq);
         if (los)
         {
+            dist = Len(at - eye);
             if (s.since < 0 || now - s.lastSeen > 1.0f)
                 s.since = now;
             bool dark;
             int light;
-            float spot = PvpSpotTime(bot, e, dist, ps, dark, light) * PvpSpotScale(tier);
+            float spot = PvpSpotTime(es, dist, ps, dark, light) * PvpSpotScale(tier);
             if (now - s.heardAt < 2.0f)
                 spot *= 0.6f;
             if (look.holdingAngle && off < 25.0f)
@@ -254,7 +252,7 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
                 {
                     s.aware = 1.0f;
                     s.spotted = true;
-                    if (!PvpFfa() && ps.teamwork >= 0.5f && now - s.calledAt > 3.0f)
+                    if (!ffa && ps.teamwork >= 0.5f && now - s.calledAt > 3.0f)
                     {
                         s.calledAt = now;
                         int told = 0;
@@ -295,23 +293,21 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
             s.lastPos = at;
             if (s.spotted)
             {
-                bool firing = PvpEnemyFiring(e);
-                V3 ef = Forward(F<float>(Vars(e), EV_VANGLE), F<float>(Vars(e), EV_VANGLE + 4));
-                V3 toMe = Center(bot) - Eye(e);
+                V3 toMe = Center(bot) - es.eye;
                 float l = Len(toMe);
-                float aimDot = l > 1.0f ? (ef.x * toMe.x + ef.y * toMe.y + ef.z * toMe.z) / l : 0.0f;
-                if (firing && aimDot > 0.996f)
+                float aimDot = l > 1.0f ? (es.fwd.x * toMe.x + es.fwd.y * toMe.y + es.fwd.z * toMe.z) / l : 0.0f;
+                if (es.firing && aimDot > 0.996f)
                     look.supp += sdt * 1.2f * (1.0f - 0.4f * ps.aggression) * (1.3f - 0.08f * tier);
 
                 // Threat-based target priority scaled by difficulty tier (lower score = higher priority).
                 float aw = tier / 7.0f;
                 float score = dist;
                 if (aimDot > 0.96f)
-                    score *= firing ? (0.85f - 0.35f * aw) : (0.95f - 0.23f * aw);
-                else if (firing)
+                    score *= es.firing ? (0.85f - 0.35f * aw) : (0.95f - 0.23f * aw);
+                else if (es.firing)
                     score *= 0.95f - 0.13f * aw;
                 score *= 1.0f + (off / 90.0f) * (0.45f - 0.15f * aw);
-                if (tier >= 4 && F<float>(Vars(e), EV_HEALTH) < 35.0f)
+                if (tier >= 4 && es.health < 35.0f)
                     score *= 0.88f;
                 if (e == look.scanTarget)
                     score *= 0.75f + 0.13f * aw;
@@ -333,7 +329,8 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
         }
         else
         {
-            PvpHear(bot, e, s, dist, false, tier, now);
+            if (distSq <= 2200.0f * 2200.0f)
+                PvpHear(bot, es, s, dist, false, tier, now);
             if (!s.spotted)
                 s.aware = (std::max)(0.0f, s.aware - sdt * 0.5f);
             else if (now - s.lastSeen > (2.5f + 4.0f * ps.patience) * PvpMemoryScale(tier))
@@ -344,7 +341,7 @@ static void PvpUpdatePerception(void* bot, PvpBot& b, const Personality& ps, int
                     AiLog("pvp: '%s' forgets where '%s' was", AiName(bot).c_str(), AiName(e).c_str());
             }
         }
-    });
+    }
 
     look.scanTarget = target;
     look.scanUnnoticed = unnoticed;

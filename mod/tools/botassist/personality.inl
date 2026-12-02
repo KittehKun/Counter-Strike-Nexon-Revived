@@ -35,7 +35,7 @@ struct Personality
     std::string why;      // the last choice its personality made (PsWhy), and when
     float whyAt = -100;
 };
-static std::map<void*, Personality> g_personality;      // by bot edict
+static std::unordered_map<void*, Personality> g_personality; // by bot edict
 static std::map<std::string, Personality> g_psOverride; // ai_personality: traits set by hand, by name (lower case)
 
 // what each bot did in this match, by name (the summary at its end)
@@ -142,10 +142,12 @@ static Personality& PersonalityOf(void* bot)
     if (!bot)
         return none;
     const char* n = String(F<int>(Vars(bot), EV_NETNAME));
-    std::string name = n ? n : "";
+    if (!n)
+        n = "";
     Personality& p = g_personality[bot];
-    if (p.name != name)
+    if (p.name != n)
     {
+        std::string name = n;
         p = Personality();
         p.name = name;
         unsigned h = 2166136261u; // FNV-1a of the name (case-blind), never 0 for the xorshift
